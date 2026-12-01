@@ -68,6 +68,30 @@ if we have 3 shared prefix A, B, C, which have [2, 3, 4] questions corresponding
 the shared prefix benchmark will send the requests to the
 backend in the following order: `[A+Q1, A+Q2, B+Q1, B+Q2, B+Q3, C+Q1, C+Q2, C+Q3]`.
 
+### Coalescing concurrent reads from cold storage
+
+On this experimental branch, set `--hicache-storage-prefetch-policy coalesce`
+on a HiCache server with an L3 backend. When concurrent requests need the same
+page-aligned KV span, one request reads it and the others match the published
+pages in the host cache. This path supports single-rank full attention.
+
+The following measurements used commit `365fe053c`, Qwen2.5-1.5B (BF16),
+one shared NVIDIA H20 and `fast_file` with four read workers. Each burst
+contained four requests with different suffixes. Six rounds covered 4,096-,
+6,144- and 8,192-token prefixes. GPU, host and target file pages started cold
+for each burst. Goodput counts requests with TTFT ≤500 ms and TPOT ≤50 ms,
+divided by the sum of the burst durations.
+
+| Prefixes within a burst | Policy | P95 TTFT (ms) | Goodput (requests/s) | Pages read by fast_file |
+| --- | --- | ---: | ---: | ---: |
+| Shared | `wait_complete` | 544 | 7.65 | 22,272 |
+| Shared | `coalesce` | 306 | 11.70 | 6,912 |
+| Independent | `wait_complete` | 1,073 | 3.04 | 22,272 |
+| Independent | `coalesce` | 938 | 3.19 | 22,272 |
+
+With shared prefixes, both policies triggered 2.95 GiB of physical reads.
+Coalescing removed repeated reads served by the OS page cache. All 144
+eight-token outputs from `coalesce` matched their `wait_complete` counterparts.
 
 ## Multi Modality Benchmark (WIP)
 ### Supported Datasets:
