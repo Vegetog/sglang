@@ -9,6 +9,7 @@ from datetime import timedelta
 from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from weakref import WeakValueDictionary
 
 import torch
 
@@ -206,7 +207,7 @@ def _terminated_query(cache, rid, hit_tokens):
     cache.cache_controller.prefetch_hit_queue.put(operation)
 
 
-def _timeout_fixture(mode="buffer_only", policy="timeout", tokens=8):
+def _storage_cache(mode, policy):
     cache, pipeline, req = _staged_fixture()
     pipeline.staged_prefetches.clear()
     cache.host_memory_mode = mode
@@ -221,6 +222,11 @@ def _timeout_fixture(mode="buffer_only", policy="timeout", tokens=8):
     cache.dec_host_lock_ref = Mock()
     cache.cache_controller.pp_prefetch_decisions = {}
     cache.cache_controller.prefetch_tokens_occupied = 0
+    return cache
+
+
+def _timeout_fixture(mode="buffer_only", policy="timeout", tokens=8):
+    cache = _storage_cache(mode, policy)
     cache.prefetch_from_storage(_REQ, 0, list(range(tokens)))
     return cache, cache.ongoing_prefetch[_REQ].operation
 
@@ -522,6 +528,80 @@ class TestCostAwareStoragePrefetch(unittest.TestCase):
                             cache.check_prefetch_progress(_REQ), should_stop
                         )
                     self.assertEqual(op.is_terminated(), should_stop)
+
+
+class TestCoalescedStoragePrefetch(unittest.TestCase):
+    def setUp(self):
+        self.cache = _storage_cache("cache", "coalesce")
+        self.cache.tp_world_size = self.cache.pp_size = 1
+        self.cache.tree_components = [ComponentType.FULL]
+        self.cache.sidecar_pool_specs = []
+        self.cache._coalesced_leaders = WeakValueDictionary()
+        disagg = patch(
+            "sglang.srt.mem_cache.unified_radix_cache.get_disagg",
+            return_value=SimpleNamespace(disaggregation_mode="null"),
+        )
+        disagg.start()
+        self.addCleanup(disagg.stop)
+        self.follower = CacheRequestHandle("follower", 0)
+        self.tokens = list(range(8))
+
+    def test_cancelled_follower_owns_no_read_and_leader_abort_releases_peers(self):
+        cache = self.cache
+        cache.prefetch_from_storage(_REQ, 0, self.tokens + [10])
+        cache.prefetch_from_storage(self.follower, 0, self.tokens + [11])
+        self.assertFalse(cache.check_prefetch_progress(self.follower))
+        cache._abandon_attempt(self.follower)
+        self.assertTrue(cache.check_prefetch_progress(self.follower))
+        op = cache.ongoing_prefetch[_REQ].operation
+        self.assertFalse(op.is_terminated())
+        self.assertEqual(cache.cache_controller.prefetch_queue.qsize(), 1)
+        next_attempt = CacheRequestHandle(self.follower.rid, 1)
+        cache.prefetch_from_storage(next_attempt, 0, self.tokens)
+        cache._abandon_attempt(_REQ)
+        self.assertTrue(op.is_terminated())
+        self.assertTrue(cache.check_prefetch_progress(next_attempt))
+
+    def test_lookup_miss_followed_by_retry_cannot_recapture_a_follower(self):
+        cache = self.cache
+        for handle in (_REQ, self.follower):
+            cache.prefetch_from_storage(handle, 0, self.tokens)
+        cache.revoke_pending_prefetch(_REQ)
+        cache.prefetch_from_storage(_REQ, 0, self.tokens)
+        self.assertTrue(cache.check_prefetch_progress(self.follower))
+        self.assertFalse(cache.check_prefetch_progress(_REQ))
+        self.assertEqual(cache.cache_controller.prefetch_queue.qsize(), 2)
+
+    def test_different_namespaces_chains_or_full_page_spans_read_independently(self):
+        cache = self.cache
+        for i, params in enumerate(
+            (
+                {},
+                {"extra_key": "adapter-A"},
+                {"cache_salt": "tenant-A"},
+                {"last_hash": "11" * 32},
+                {"last_hash": "22" * 32},
+            )
+        ):
+            cache.prefetch_from_storage(
+                CacheRequestHandle(str(i), 0), 0, self.tokens, **params
+            )
+        cache.prefetch_from_storage(
+            CacheRequestHandle("different-last-page", 0), 0, self.tokens[:-1] + [99]
+        )
+        self.assertEqual(cache.cache_controller.prefetch_queue.qsize(), 6)
+        self.assertFalse(cache._storage_prefetch_wait)
+
+    def test_unsupported_stack_retains_wait_complete_behavior(self):
+        cache = self.cache
+        cache.tp_world_size = 2
+        for handle in (_REQ, self.follower):
+            cache.prefetch_from_storage(handle, 0, self.tokens)
+            self.assertFalse(cache.check_prefetch_progress(handle))
+        self.assertEqual(cache.cache_controller.prefetch_queue.qsize(), 2)
+        self.assertEqual(
+            cache.prefetch_outcome_stats_snapshot()["coalesce_followers"], 0
+        )
 
 
 class TestStorageReadAdmission(unittest.TestCase):

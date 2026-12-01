@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 _PREFETCH_POLICIES = (
     "best_effort",
     "wait_complete",
+    "coalesce",
     "timeout",
     *COST_PREFETCH_POLICIES,
 )

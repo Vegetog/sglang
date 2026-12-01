@@ -413,6 +413,39 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         self.assertTrue(torch.equal(loaded_v, expected_v))
         cons.sanity_check()
 
+    @requires(
+        lambda cfg: (
+            cfg.components == (ComponentType.FULL,)
+            and cfg.page_size == 16
+            and not cfg.is_eagle
+        ),
+        "full-attention single-rank coalescing fixture",
+    )
+    def test_coalesced_l3_read_is_published_for_a_different_request(self):
+        storage_dir = self._make_storage_dir()
+        seq = self._make_seq(1, 4)
+        expected_k, expected_v = self._l3_produce(storage_dir, seq, marker=7)
+        cons, allocator, _ = self._l3_consumer(storage_dir)
+        cons.prefetch_stop_policy = "coalesce"
+        leader = CacheRequestHandle("leader", 0)
+        follower = CacheRequestHandle("follower", 0)
+        anchor = cons.root_node_handle()
+        for handle, suffix in ((leader, 1000), (follower, 2000)):
+            cons.prefetch_from_storage(handle, anchor, array("q", seq + [suffix] * 4))
+        self.assertEqual(len(cons.ongoing_prefetch), 1)
+        self.assertFalse(cons.check_prefetch_progress(follower))
+        self._run_prefetch_to_completion(cons, leader)
+        self.assertTrue(cons.check_prefetch_progress(follower))
+        match = match_prefix(cons, seq + [2000] * 4)
+        self.assertEqual(match.host_hit_length, len(seq))
+        self._load_back_node(cons, match.last_host_node)
+        rows = cons.path_device_indices(match_prefix(cons, seq).last_device_node)
+        k, v = self._snapshot_full_kv(allocator, rows)
+        self.assertTrue(torch.equal(k, expected_k))
+        self.assertTrue(torch.equal(v, expected_v))
+        self.assertEqual(cons.prefetch_outcome_stats_snapshot()["issued"], 1)
+        cons.sanity_check()
+
     @requires_hicache
     @requires(
         lambda cfg: not cfg.has_mamba,

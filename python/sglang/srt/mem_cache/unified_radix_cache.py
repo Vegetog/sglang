@@ -23,6 +23,7 @@ from typing import (
     Sequence,
     TypeVar,
 )
+from weakref import WeakValueDictionary
 
 import msgspec
 import torch
@@ -216,6 +217,9 @@ class _StoragePrefetchWait(msgspec.Struct):
     timeout_s: float = 0.0
     # Rank-agreed verdict of the per-tick vote; admission polls only read it.
     expired: bool = False
+    # Only the leader owns storage slots. An operation id distinguishes retries
+    # of the same request attempt that may replace its original read.
+    coalesced_leader: Optional[tuple[CacheRequestHandle, int]] = None
 
 
 class _OngoingPrefetch(NamedTuple):
@@ -415,6 +419,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # Cumulative prefetch-outcome counters, exported through the
         # log_storage_metrics flow.
         self._prefetch_outcome_stats: dict[str, float] = {
+            "coalesce_leaders": 0,
+            "coalesce_followers": 0,
             "admission_skipped": 0,
             "admission_full": 0,
             "admission_partial": 0,
@@ -540,6 +546,10 @@ class UnifiedRadixCache(BasePrefixCache):
         # last restorable SWA window (see _record_storage_swa_gap).
         self._storage_swa_gap_end_by_reqid: dict[CacheRequestHandle, int] = {}
         self.ongoing_prefetch: dict[CacheRequestHandle, _OngoingPrefetch] = {}
+        # Never extend the lifetime of a retired read or its host buffers.
+        self._coalesced_leaders: WeakValueDictionary[tuple, PrefetchOperation] = (
+            WeakValueDictionary()
+        )
         self._storage_prefetch_wait: dict[CacheRequestHandle, _StoragePrefetchWait] = {}
         # Rank-agreed L3-hit tokens not yet resolved as usable or unfulfilled.
         # Cache-mode entries survive L3->L2 until H2D succeeds or admission
@@ -2885,6 +2895,41 @@ class UnifiedRadixCache(BasePrefixCache):
         storage_hit_count -= storage_hit_count % self.page_size
         return storage_hit_count
 
+    def _coalescing_key(
+        self,
+        key: RadixKey,
+        anchor: NodeId,
+        start: int,
+        last_hash: Optional[str],
+        prefix_keys: Optional[list[str]],
+        assume_stored: bool,
+        kv_hints: Optional[KvHintsEnvelope],
+    ) -> Optional[tuple]:
+        if (
+            self.host_memory_mode != "cache"
+            or self.tp_world_size != 1
+            or self.pp_size != 1
+            or set(self.tree_components) != {ComponentType.FULL}
+            or self.sidecar_pool_specs
+            or key.is_bigram
+            or kv_hints is not None
+            or get_disagg().disaggregation_mode != "null"
+            or (start > 0 and last_hash is None)
+        ):
+            return None
+        # token bytes are from the aligned suffix; anchor/hash and namespace
+        # identify its preceding KV. This never compares the uncacheable tail.
+        return (
+            anchor,
+            start,
+            last_hash,
+            key.extra_key,
+            key.cache_salt,
+            assume_stored,
+            tuple(prefix_keys) if prefix_keys is not None else None,
+            array("q", key.raw_token_ids()).tobytes(),
+        )
+
     @rank_consensus(same_params=["request.rid", "len(new_input_tokens)"])
     def prefetch_from_storage(
         self,
@@ -2906,7 +2951,7 @@ class UnifiedRadixCache(BasePrefixCache):
         req_id = request.rid
         self.storage_prefetch_retries.cancel(req_id)
         wait = self._storage_prefetch_wait.get(request)
-        if wait is not None and wait.expired:
+        if wait is not None and (wait.expired or wait.coalesced_leader is not None):
             return
         submission = self.cache_controller.get_prefetch_submission(req_id)
         if submission is not None:
@@ -2964,6 +3009,37 @@ class UnifiedRadixCache(BasePrefixCache):
             # spend the re-issue budget the admission-time device-hit-loss
             # re-query needs once the device match evicts while queued.
             return
+        flight_key = None
+        if getattr(self, "prefetch_stop_policy", None) == "coalesce":
+            flight_key = self._coalescing_key(
+                prefetch_key,
+                last_host_node_id,
+                storage_start,
+                last_hash,
+                prefix_keys,
+                assume_stored,
+                kv_hints,
+            )
+            if flight_key is not None:
+                leader = self._coalesced_leaders.get(flight_key)
+                active = (
+                    self.ongoing_prefetch.get(leader.handle)
+                    if leader is not None
+                    else None
+                )
+                if active is not None and active.operation is leader:
+                    self._storage_prefetch_wait[request] = _StoragePrefetchWait(
+                        coalesced_leader=(leader.handle, leader.id)
+                    )
+                    stats["coalesce_followers"] += 1
+                    logger.info(
+                        "HiCache L3 coalesce req=%s role=follower leader=%s start=%d tokens=%d",
+                        req_id,
+                        leader.handle.rid,
+                        storage_start,
+                        prefetch_length,
+                    )
+                    return
         if not buffer_mode and self.cache_controller.prefetch_rate_limited():
             stats["declined_rate_limited"] += 1
             # Paced: the limiter clears as transfers finish, not on the next pass.
@@ -3055,6 +3131,16 @@ class UnifiedRadixCache(BasePrefixCache):
             anchor_lock_params,
             comp_xfers,
         )
+        if flight_key is not None:
+            self._coalesced_leaders[flight_key] = operation
+            stats["coalesce_leaders"] += 1
+            logger.info(
+                "HiCache L3 coalesce req=%s role=leader leader=%s start=%d tokens=%d",
+                req_id,
+                req_id,
+                storage_start,
+                prefetch_length,
+            )
         if buffer_mode:
             # The query reads no tree state; pinning across it would hold the
             # anchor cap for a storage round trip, so the pin waits for IO commit.
@@ -3143,7 +3229,7 @@ class UnifiedRadixCache(BasePrefixCache):
             return stop
         if self.prefetch_stop_policy == "best_effort":
             return True
-        if self.prefetch_stop_policy == "wait_complete":
+        if self.prefetch_stop_policy in ("wait_complete", "coalesce"):
             # Completion is committed by the ACK drain (sync-thread MIN-reduced
             # progress, rank-min queue drain); a vote here only adds collectives.
             return False
@@ -3325,6 +3411,17 @@ class UnifiedRadixCache(BasePrefixCache):
             return self._check_pp_prefetch_progress(request)
 
         if request not in self.ongoing_prefetch:
+            if self.prefetch_stop_policy == "coalesce":
+                wait = self._storage_prefetch_wait.get(request)
+                if wait is not None and wait.coalesced_leader is not None:
+                    owner, operation_id = wait.coalesced_leader
+                    info = self.ongoing_prefetch.get(owner)
+                    if info is not None and info.operation.id == operation_id:
+                        return False
+                    # Completion publishes to L2 before retiring the owner. A miss
+                    # or cancellation retires it too. Normal admission rematches
+                    # the tree in every case and computes any missing suffix.
+                    del self._storage_prefetch_wait[request]
             return True
 
         operation = self.ongoing_prefetch[request].operation
@@ -3704,7 +3801,10 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def can_poll_prefetch_progress(self) -> bool:
         # The other stop policies end the prefetch when progress is checked.
-        return self.enable_storage and self.prefetch_stop_policy == "wait_complete"
+        return self.enable_storage and self.prefetch_stop_policy in (
+            "wait_complete",
+            "coalesce",
+        )
 
     @rank_consensus(same_params=True)
     def _abandon_attempt(self, request: CacheRequestHandle) -> None:

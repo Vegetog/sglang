@@ -190,10 +190,12 @@ class Memory(msgspec.Struct):
         str,
         Arg(
             help=(
-                "Control when storage prefetch stops. adaptive re-estimates the next "
+                "Control when storage prefetch stops. coalesce waits for shared in-flight "
+                "reads of identical whole-page spans on single-rank full attention. "
+                "adaptive re-estimates the next "
                 "transfer batch at admission polls; frozen keeps its first estimate. "
                 "admission also caps the prefix before the L3 query using queued prefill work. "
-                "These policies require calibrated SGLANG_HICACHE_PREFILL_TOKENS_PER_S and "
+                "adaptive, frozen and admission require calibrated SGLANG_HICACHE_PREFILL_TOKENS_PER_S and "
                 "SGLANG_HICACHE_STORAGE_TOKENS_PER_S for single-rank full attention."
             ),
             choices=[
@@ -203,6 +205,7 @@ class Memory(msgspec.Struct):
                 "adaptive",
                 "frozen",
                 "admission",
+                "coalesce",
             ],
         ),
     ] = "timeout"
