@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import ReqKvInfo, split_cached_prefix_by_tier
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
@@ -205,7 +206,7 @@ def _terminated_query(cache, rid, hit_tokens):
     cache.cache_controller.prefetch_hit_queue.put(operation)
 
 
-def _timeout_fixture(mode="buffer_only", policy="timeout"):
+def _timeout_fixture(mode="buffer_only", policy="timeout", tokens=8):
     cache, pipeline, req = _staged_fixture()
     pipeline.staged_prefetches.clear()
     cache.host_memory_mode = mode
@@ -220,7 +221,7 @@ def _timeout_fixture(mode="buffer_only", policy="timeout"):
     cache.dec_host_lock_ref = Mock()
     cache.cache_controller.pp_prefetch_decisions = {}
     cache.cache_controller.prefetch_tokens_occupied = 0
-    cache.prefetch_from_storage(_REQ, 0, list(range(8)))
+    cache.prefetch_from_storage(_REQ, 0, list(range(tokens)))
     return cache, cache.ongoing_prefetch[_REQ].operation
 
 
@@ -439,6 +440,88 @@ class TestStoragePrefetchTimeout(unittest.TestCase):
             fork_ranks(
                 _two_rank_divergent_live_sets, args=(f"{tmpdir}/gloo",), nprocs=2
             )
+
+
+class TestCostAwareStoragePrefetch(unittest.TestCase):
+    def test_slow_second_batch_reuses_only_completed_prefix(self):
+        for policy, stops in (("adaptive", True), ("frozen", False)):
+            with (
+                self.subTest(policy=policy),
+                envs.SGLANG_HICACHE_STORAGE_TOKENS_PER_S.override(4000),
+                envs.SGLANG_HICACHE_PREFILL_TOKENS_PER_S.override(1000),
+            ):
+                cache, op = _timeout_fixture(mode="cache", policy=policy, tokens=512)
+                op.start_time = 0.0
+                op.host_indices = torch.arange(512)
+                op.hash_value = [str(i) for i in range(256)]
+                cache.ongoing_prefetch[_REQ] = cache.ongoing_prefetch[_REQ]._replace(
+                    host_indices=op.host_indices
+                )
+                cache.tree_core.insert_host = Mock(
+                    return_value=SimpleNamespace(
+                        cache_actions=[], host_insert_dropped=False, prefix_len=0
+                    )
+                )
+                cache.tree_core.commit_hicache_transfers = Mock()
+                # First batch (128 two-token pages) was ACKed before admission.
+                op.completed_tokens = 256
+                with patch("time.monotonic", return_value=0.1):
+                    self.assertFalse(cache.check_prefetch_progress(_REQ))
+                # The second ACK has stalled past the 256ms saved prefill.
+                with patch("time.monotonic", return_value=0.4):
+                    self.assertEqual(cache.check_prefetch_progress(_REQ), stops)
+                if stops:
+                    _, key, slots, hashes = cache.tree_core.insert_host.call_args.args
+                    self.assertEqual(
+                        (len(key), slots.numel(), len(hashes)), (256, 256, 128)
+                    )
+                    self.assertEqual(cache.pop_prefetch_loaded_span(_REQ), (256, 0))
+                    self.assertTrue(op.deadline_expired)
+                else:
+                    cache.tree_core.insert_host.assert_not_called()
+                    self.assertFalse(op.is_terminated())
+
+    def test_queue_overlap_reduces_remaining_read_time(self):
+        for policy in ("adaptive", "frozen"):
+            with (
+                self.subTest(policy=policy),
+                envs.SGLANG_HICACHE_STORAGE_TOKENS_PER_S.override(500),
+                envs.SGLANG_HICACHE_PREFILL_TOKENS_PER_S.override(1000),
+            ):
+                cache, op = _timeout_fixture(mode="cache", policy=policy)
+                op.start_time = 0.0
+                # Full read is predicted at 16ms; admission only blocks at 12ms.
+                # Waiting the remaining 4ms saves 8ms of marginal prefill.
+                with patch("time.monotonic", return_value=0.012):
+                    self.assertFalse(cache.check_prefetch_progress(_REQ))
+                fresh, fresh_op = _timeout_fixture(mode="cache", policy=policy)
+                fresh_op.start_time = 0.012
+                with patch("time.monotonic", return_value=0.012):
+                    self.assertTrue(fresh.check_prefetch_progress(_REQ))
+                self.assertTrue(fresh_op.is_terminated())
+
+    def test_new_ack_revises_rate_and_preserves_final_ack_ownership(self):
+        with (
+            envs.SGLANG_HICACHE_STORAGE_TOKENS_PER_S.override(4000),
+            envs.SGLANG_HICACHE_PREFILL_TOKENS_PER_S.override(1000),
+        ):
+            for completed, should_stop in ((256, True), (512, False)):
+                with self.subTest(completed=completed):
+                    cache, op = _timeout_fixture(
+                        mode="cache", policy="adaptive", tokens=512
+                    )
+                    op.start_time = 0.0
+                    op.host_indices = torch.arange(512)
+                    op.hash_value = [str(i) for i in range(256)]
+                    cache._handle_prefetch_result = Mock()
+                    with patch("time.monotonic", return_value=0.0):
+                        self.assertFalse(cache.check_prefetch_progress(_REQ))
+                    op.completed_tokens = completed
+                    with patch("time.monotonic", return_value=0.3):
+                        self.assertEqual(
+                            cache.check_prefetch_progress(_REQ), should_stop
+                        )
+                    self.assertEqual(op.is_terminated(), should_stop)
 
 
 class TestStagedPrefetchLifecycle(unittest.TestCase):

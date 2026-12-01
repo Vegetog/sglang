@@ -21,6 +21,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
+from sglang.srt.mem_cache.prefetch_cost import COST_PREFETCH_POLICIES
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_STORAGE,
     StorageMetricsCollector,
@@ -34,7 +35,12 @@ logger = logging.getLogger(__name__)
 
 # Kept in sync with the server-args choices; validated here so an admin request
 # carrying a bad policy is rejected before it can touch the controller.
-_PREFETCH_POLICIES = ("best_effort", "wait_complete", "timeout")
+_PREFETCH_POLICIES = (
+    "best_effort",
+    "wait_complete",
+    "timeout",
+    *COST_PREFETCH_POLICIES,
+)
 _WRITE_POLICIES = ("write_back", "write_through", "write_through_selective")
 
 
@@ -68,6 +74,11 @@ class StorageAttachment:
         )
         if invalid is not None:
             return False, invalid
+        if hicache_storage_prefetch_policy in COST_PREFETCH_POLICIES:
+            try:
+                cache.validate_cost_prefetch()
+            except ValueError as exc:
+                return False, str(exc)
         if (
             hicache_write_policy == "write_back"
             and cache.host_memory_mode == "buffer_only"

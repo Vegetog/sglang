@@ -189,8 +189,13 @@ class Memory(msgspec.Struct):
     hicache_storage_prefetch_policy: A[
         str,
         Arg(
-            help="Control when prefetching from the storage backend should stop.",
-            choices=["best_effort", "wait_complete", "timeout"],
+            help=(
+                "Control when storage prefetch stops. adaptive re-estimates the next "
+                "transfer batch at admission polls; frozen keeps its first estimate. "
+                "Both require calibrated SGLANG_HICACHE_PREFILL_TOKENS_PER_S and "
+                "SGLANG_HICACHE_STORAGE_TOKENS_PER_S for single-rank full attention."
+            ),
+            choices=["best_effort", "wait_complete", "timeout", "adaptive", "frozen"],
         ),
     ] = "timeout"
     hicache_storage_backend_extra_config: A[

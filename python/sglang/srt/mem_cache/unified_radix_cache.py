@@ -3,6 +3,7 @@ from __future__ import annotations
 import atexit
 import json
 import logging
+import math
 import threading
 import time
 import zlib
@@ -66,6 +67,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
 from sglang.srt.mem_cache.capacity import owner_rows_ready
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.hicache_storage import (
+    STORAGE_BATCH_SIZE,
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
@@ -86,6 +88,10 @@ from sglang.srt.mem_cache.kv.plan import (
     TREE_WINDOW,
 )
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.prefetch_cost import (
+    COST_PREFETCH_POLICIES,
+    PrefetchCostDecision,
+)
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_key_binding import storage_key_to_event_hashes
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
@@ -683,6 +689,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
         self.load_back_threshold = 10
         self.prefetch_stop_policy = get_memory().hicache_storage_prefetch_policy
+        if self.prefetch_stop_policy in COST_PREFETCH_POLICIES:
+            self.validate_cost_prefetch()
 
         # Runtime attach/detach of the L3 backend (startup, admin API, atexit).
         atexit.register(self.shutdown)
@@ -699,9 +707,33 @@ class UnifiedRadixCache(BasePrefixCache):
                 extra_metric_labels=self.extra_metric_labels,
             )
 
+    def validate_cost_prefetch(self) -> None:
+        if (
+            self.tp_world_size != 1
+            or self.pp_size != 1
+            or set(self.tree_components) != {ComponentType.FULL}
+            or self.sidecar_pool_specs
+        ):
+            raise ValueError(
+                "Cost-aware HiCache prefetch requires single-rank full attention without sidecars."
+            )
+        for field in (
+            envs.SGLANG_HICACHE_PREFILL_TOKENS_PER_S,
+            envs.SGLANG_HICACHE_STORAGE_TOKENS_PER_S,
+        ):
+            rate = field.get()
+            if rate is None or not math.isfinite(rate) or rate <= 0:
+                raise ValueError(
+                    f"Set {field.name} to a positive, finite calibrated rate."
+                )
+
     def register_sidecar_pool(
         self, spec: SidecarPoolSpec, entry: Optional[PoolEntry] = None
     ) -> None:
+        if self.prefetch_stop_policy in COST_PREFETCH_POLICIES:
+            raise ValueError(
+                "Cost-aware HiCache prefetch does not support sidecar pools."
+            )
         if entry is not None:
             if self.cache_controller is None:
                 raise RuntimeError("HiCache controller is not attached.")
@@ -2967,7 +2999,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _start_storage_prefetch_wait(self, operation: PrefetchOperation) -> None:
         if (
-            self.prefetch_stop_policy == "timeout"
+            self.prefetch_stop_policy in ("timeout", *COST_PREFETCH_POLICIES)
             and operation.handle not in self._storage_prefetch_wait
         ):
             # Start at the first blocked admission poll; refetches keep this budget.
@@ -3002,6 +3034,41 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @rank_consensus(same_results=True)
     def _can_terminate_prefetch(self, operation: PrefetchOperation) -> bool:
+        if self.prefetch_stop_policy in COST_PREFETCH_POLICIES:
+            target = (
+                operation.stats_requested_tokens
+                if operation.host_indices is None
+                else len(operation.hash_value) * self.page_size
+            )
+            if operation.cost_decision is None:
+                operation.cost_decision = PrefetchCostDecision(
+                    operation.start_time,
+                    envs.SGLANG_HICACHE_STORAGE_TOKENS_PER_S.get(),
+                    envs.SGLANG_HICACHE_PREFILL_TOKENS_PER_S.get(),
+                )
+            first_poll = operation.cost_decision.first_action is None
+            action = (
+                "timeout"
+                if self._prefetch_deadline_expired(operation)
+                else operation.cost_decision.action(
+                    now=time.monotonic(),
+                    completed=operation.completed_tokens,
+                    target=target,
+                    ack_batch_tokens=STORAGE_BATCH_SIZE * self.page_size,
+                    frozen=self.prefetch_stop_policy == "frozen",
+                )
+            )
+            stop = action not in ("wait", "await_final_ack")
+            if stop or (first_poll and action == "wait"):
+                logger.info(
+                    "HiCache prefetch decision req=%s policy=%s action=%s completed=%d target=%d",
+                    operation.request_id,
+                    self.prefetch_stop_policy,
+                    action,
+                    operation.completed_tokens,
+                    target,
+                )
+            return stop
         if self.prefetch_stop_policy == "best_effort":
             return True
         if self.prefetch_stop_policy == "wait_complete":
@@ -3194,7 +3261,7 @@ class UnifiedRadixCache(BasePrefixCache):
             if not self._can_terminate_prefetch(operation):
                 self._start_storage_prefetch_wait(operation)
                 return False
-            if self.prefetch_stop_policy == "timeout":
+            if self.prefetch_stop_policy in ("timeout", *COST_PREFETCH_POLICIES):
                 self._mark_prefetch_deadline_expired(operation)
 
         self.cache_controller.terminate_prefetch(operation)
