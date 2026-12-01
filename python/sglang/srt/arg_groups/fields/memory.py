@@ -192,10 +192,18 @@ class Memory(msgspec.Struct):
             help=(
                 "Control when storage prefetch stops. adaptive re-estimates the next "
                 "transfer batch at admission polls; frozen keeps its first estimate. "
-                "Both require calibrated SGLANG_HICACHE_PREFILL_TOKENS_PER_S and "
+                "admission also caps the prefix before the L3 query using queued prefill work. "
+                "These policies require calibrated SGLANG_HICACHE_PREFILL_TOKENS_PER_S and "
                 "SGLANG_HICACHE_STORAGE_TOKENS_PER_S for single-rank full attention."
             ),
-            choices=["best_effort", "wait_complete", "timeout", "adaptive", "frozen"],
+            choices=[
+                "best_effort",
+                "wait_complete",
+                "timeout",
+                "adaptive",
+                "frozen",
+                "admission",
+            ],
         ),
     ] = "timeout"
     hicache_storage_backend_extra_config: A[

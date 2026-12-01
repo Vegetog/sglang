@@ -524,6 +524,125 @@ class TestCostAwareStoragePrefetch(unittest.TestCase):
                     self.assertEqual(op.is_terminated(), should_stop)
 
 
+class TestStorageReadAdmission(unittest.TestCase):
+    def test_queue_work_bounds_l3_submission_and_preserves_local_match(self):
+        from sglang.srt.managers.scheduler import Scheduler
+
+        # 1,000 tokens/s storage, 4,000 tokens/s net prefill. The second
+        # arrival can hide 100 ms of I/O behind 400 runnable prefill tokens.
+        for queued_tokens, expected in ((0, 0), (400, 100), (2048, 512)):
+            with (
+                self.subTest(queued_tokens=queued_tokens),
+                envs.SGLANG_HICACHE_STORAGE_TOKENS_PER_S.override(1000),
+                envs.SGLANG_HICACHE_PREFILL_TOKENS_PER_S.override(4000),
+                patch(
+                    "sglang.srt.managers.scheduler.get_memory",
+                    return_value=SimpleNamespace(hicache_host_memory_mode="cache"),
+                ),
+            ):
+                cache, _, req = _staged_fixture()
+                cache.host_memory_mode = "cache"
+                cache.buffer_pipeline = None
+                cache.prefetch_stop_policy = "admission"
+                cache.hicache_storage_pass_prefix_keys = False
+                cache.is_backuped = lambda node: True
+                cache.window_reprefill_tail_tokens = lambda req: 0
+                cache.get_last_hash_value = lambda node: None
+                cache.inc_host_lock_ref = Mock()
+                cache.cache_controller.pp_prefetch_decisions = {}
+                req.full_untruncated_fill_ids = array("q", range(519))
+                req._compute_max_prefix_len = lambda n: n - 1
+                req.cache_salt = None
+                req.kv_hints = None
+                req.last_host_node = 0
+                req.extra_key = None
+                req.prefix_len, req.host_hit_length = 2, 4
+                req.init_next_round_input = Mock()
+                cache.storage_prefetch_retries.poll_miss(req.rid)
+                queued = SimpleNamespace(
+                    cache_request_handle=CacheRequestHandle("ahead", 0),
+                    num_matched_prefix_tokens=150,
+                    seqlen=queued_tokens + 150,
+                )
+                # The target's own input and later arrivals never buy overlap at retry.
+                scheduler = SimpleNamespace(
+                    tree_cache=cache,
+                    enable_unified_cache_external_linker=False,
+                    enable_hicache_storage=True,
+                    max_prefill_tokens=2048,
+                    chunked_prefill_size=None,
+                    chunked_req=None,
+                    waiting_queue=[queued, req, queued],
+                )
+                scheduler._prefill_work_ahead = lambda r: Scheduler._prefill_work_ahead(
+                    scheduler, r
+                )
+                Scheduler._prefetch_kvcache(scheduler, req)
+                req.init_next_round_input.assert_called_once_with(
+                    cache, cow_mamba=False
+                )
+                self.assertEqual((req.prefix_len, req.host_hit_length), (2, 4))
+                queue = cache.cache_controller.prefetch_queue
+                if expected:
+                    operation = queue.get_nowait()
+                    self.assertEqual(
+                        list(operation.token_ids), list(range(6, 6 + expected))
+                    )
+                    self.assertTrue(queue.empty())
+                    # Initial query has not reserved or read any host backing.
+                    self.assertIsNone(operation.host_indices)
+                else:
+                    self.assertTrue(queue.empty())
+                    self.assertFalse(
+                        cache.has_ongoing_prefetch(req.cache_request_handle)
+                    )
+                    self.assertFalse(
+                        Scheduler._prefetch_after_device_hit_loss(scheduler, req)
+                    )
+                    self.assertFalse(cache.storage_prefetch_retries._pending)
+                self.assertEqual(
+                    cache.prefetch_outcome_stats_snapshot()[
+                        "admission_selected_tokens"
+                    ],
+                    expected,
+                )
+
+    def test_one_ready_batch_can_hide_an_inflight_read(self):
+        with (
+            envs.SGLANG_HICACHE_STORAGE_TOKENS_PER_S.override(1000),
+            envs.SGLANG_HICACHE_PREFILL_TOKENS_PER_S.override(4000),
+        ):
+            cache, op = _timeout_fixture(mode="cache", policy="admission", tokens=512)
+            self.assertTrue(cache.yield_storage_read_to_ready_batch(_REQ))
+            self.assertFalse(cache.yield_storage_read_to_ready_batch(_REQ))
+            with patch("time.monotonic", return_value=op.start_time):
+                self.assertTrue(cache.check_prefetch_progress(_REQ))
+            self.assertTrue(op.is_terminated())
+            self.assertEqual(
+                cache.prefetch_outcome_stats_snapshot()["admission_yielded_to_batch"], 1
+            )
+
+    def test_outstanding_reads_consume_the_same_overlap_budget(self):
+        with (
+            envs.SGLANG_HICACHE_STORAGE_TOKENS_PER_S.override(1000),
+            envs.SGLANG_HICACHE_PREFILL_TOKENS_PER_S.override(4000),
+            envs.SGLANG_HICACHE_STORAGE_SETUP_MS.override(10),
+        ):
+            cache, op = _timeout_fixture(mode="cache", tokens=512)
+            op.host_indices = torch.arange(512)
+            op.hash_value = [str(i) for i in range(256)]
+            # 90 ms left on the older I/O plus 10 ms setup uses all the overlap.
+            op.completed_tokens = 422
+            self.assertEqual(
+                cache.plan_storage_prefix(CacheRequestHandle("next", 0), 512, 400), 0
+            )
+            # With 40 ms older I/O left, only 50 more tokens fit.
+            op.completed_tokens = 472
+            self.assertEqual(
+                cache.plan_storage_prefix(CacheRequestHandle("next", 0), 512, 400), 50
+            )
+
+
 class TestStagedPrefetchLifecycle(unittest.TestCase):
     def test_trim_and_stage_preserve_raw_token_boundaries(self):
         for bigram in (False, True):

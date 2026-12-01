@@ -974,6 +974,7 @@ class Envs:
     # effective read rate from storage, both expressed in tokens/second.
     SGLANG_HICACHE_PREFILL_TOKENS_PER_S = EnvFloat(None)
     SGLANG_HICACHE_STORAGE_TOKENS_PER_S = EnvFloat(None)
+    SGLANG_HICACHE_STORAGE_SETUP_MS = EnvFloat(0.0)
     # Base token count for each MLA/DSA dedup broadcast chunk.
     SGLANG_MLA_DEDUP_CHUNK_TOKENS = EnvInt(2048)
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)

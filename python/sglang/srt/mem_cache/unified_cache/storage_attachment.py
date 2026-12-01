@@ -76,7 +76,7 @@ class StorageAttachment:
             return False, invalid
         if hicache_storage_prefetch_policy in COST_PREFETCH_POLICIES:
             try:
-                cache.validate_cost_prefetch()
+                cache.validate_cost_prefetch(hicache_storage_prefetch_policy)
             except ValueError as exc:
                 return False, str(exc)
         if (

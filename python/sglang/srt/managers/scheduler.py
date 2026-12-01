@@ -357,7 +357,11 @@ from sglang.srt.managers.utils import (
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.capacity import shares_memory
-from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.common import (
+    checkpoint_kv_cache,
+    prefill_load_tokens,
+    storage_prefetch_end,
+)
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
@@ -3888,6 +3892,38 @@ class Scheduler(
         for tokenized_req in recv_req:
             self.handle_generate_request(tokenized_req)
 
+    def _prefill_work_ahead(self, req: Req) -> int:
+        """Approximate one batch of runnable work before this arrival or retry."""
+        budget = min(
+            self.max_prefill_tokens,
+            self.chunked_prefill_size or self.max_prefill_tokens,
+        )
+        chunk = self.chunked_req
+        work = (
+            max(0, chunk.seqlen - chunk.extend_end)
+            if chunk is not None and chunk is not req
+            else 0
+        )
+        for queued in self.waiting_queue:
+            if queued is req or work >= budget:
+                break
+            handle = queued.cache_request_handle
+            if self.tree_cache.has_ongoing_prefetch(handle):
+                # A request waiting on the same store cannot hide this transfer.
+                continue
+            span = self.tree_cache.waiting_storage_span(handle)
+            if span is None:
+                loaded = self.tree_cache.prefetch_loaded_tokens_by_reqid.get(handle, 0)
+                if loaded:
+                    start = self.tree_cache.prefetch_loaded_storage_start_by_reqid[
+                        handle
+                    ]
+                    span = start, start + loaded
+            work += prefill_load_tokens(
+                queued.seqlen, queued.num_matched_prefix_tokens, span
+            )
+        return min(budget, work)
+
     def _prefetch_kvcache(self, req: Req, storage_hit_end: Optional[int] = None):
         if (
             self.enable_unified_cache_external_linker
@@ -3928,6 +3964,29 @@ class Scheduler(
                     req,
                     req._compute_max_prefix_len(len(req.full_untruncated_fill_ids)),
                 )
+                if getattr(tree_cache, "prefetch_stop_policy", None) == "admission":
+                    handle = req.cache_request_handle
+                    if tree_cache.has_ongoing_prefetch(handle):
+                        return
+                    # EAGLE's key consumes one trailing raw token per logical span.
+                    boundary = int(tree_cache.tree_core.is_eagle)
+                    candidate = max(0, match_end - matched_len - boundary)
+                    if storage_hit_end is not None and storage_hit_end > matched_len:
+                        candidate = min(candidate, storage_hit_end - matched_len)
+                    if candidate <= 0:
+                        return
+                    selected = tree_cache.plan_storage_prefix(
+                        handle, candidate, self._prefill_work_ahead(req)
+                    )
+                    if not selected:
+                        # A policy skip is final for this attempt. The admission-side
+                        # device-hit-loss check must not issue the same L3 read again.
+                        req.storage_prefetch_last_match_len = None
+                        tree_cache.storage_prefetch_retries.cancel(req.rid)
+                        return
+                    match_end = matched_len + selected + boundary
+                    if storage_hit_end is not None and storage_hit_end > matched_len:
+                        storage_hit_end = min(storage_hit_end, matched_len + selected)
                 new_input_tokens = req.full_untruncated_fill_ids[matched_len:match_end]
                 prefix_keys = (
                     tree_cache.get_prefix_hash_values(last_host_node)
@@ -4944,8 +5003,22 @@ class Scheduler(
                 or self.enable_lmcache
                 or self.enable_unified_cache_external_linker
             ):
-                prefetch_done = self.tree_cache.check_prefetch_progress(
-                    req.cache_request_handle
+                # A second request in the same scheduling pass has not yet
+                # overlapped any reads with the work already selected for GPU.
+                # Let that batch run once, then apply the in-flight stop policy.
+                yield_to_batch = (
+                    adder.can_run_list
+                    and getattr(self.tree_cache, "prefetch_stop_policy", None)
+                    == "admission"
+                    and self.tree_cache.yield_storage_read_to_ready_batch(
+                        req.cache_request_handle
+                    )
+                )
+                prefetch_done = (
+                    not yield_to_batch
+                    and self.tree_cache.check_prefetch_progress(
+                        req.cache_request_handle
+                    )
                 )
                 req.time_stats.observe_storage_prefetch_ready(prefetch_done)
                 if not prefetch_done:

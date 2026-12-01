@@ -91,6 +91,7 @@ from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.prefetch_cost import (
     COST_PREFETCH_POLICIES,
     PrefetchCostDecision,
+    choose_storage_prefix,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_key_binding import storage_key_to_event_hashes
@@ -414,6 +415,12 @@ class UnifiedRadixCache(BasePrefixCache):
         # Cumulative prefetch-outcome counters, exported through the
         # log_storage_metrics flow.
         self._prefetch_outcome_stats: dict[str, float] = {
+            "admission_skipped": 0,
+            "admission_full": 0,
+            "admission_partial": 0,
+            "admission_yielded_to_batch": 0,
+            "admission_candidate_tokens": 0,
+            "admission_selected_tokens": 0,
             "attempts": 0,
             "issued": 0,
             "issued_assumed_stored": 0,
@@ -690,7 +697,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self.load_back_threshold = 10
         self.prefetch_stop_policy = get_memory().hicache_storage_prefetch_policy
         if self.prefetch_stop_policy in COST_PREFETCH_POLICIES:
-            self.validate_cost_prefetch()
+            self.validate_cost_prefetch(self.prefetch_stop_policy)
 
         # Runtime attach/detach of the L3 backend (startup, admin API, atexit).
         atexit.register(self.shutdown)
@@ -707,7 +714,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 extra_metric_labels=self.extra_metric_labels,
             )
 
-    def validate_cost_prefetch(self) -> None:
+    def validate_cost_prefetch(self, policy: str) -> None:
         if (
             self.tp_world_size != 1
             or self.pp_size != 1
@@ -726,6 +733,71 @@ class UnifiedRadixCache(BasePrefixCache):
                 raise ValueError(
                     f"Set {field.name} to a positive, finite calibrated rate."
                 )
+
+        if policy == "admission":
+            setup_ms = envs.SGLANG_HICACHE_STORAGE_SETUP_MS.get()
+            if not math.isfinite(setup_ms) or setup_ms < 0:
+                raise ValueError(
+                    "SGLANG_HICACHE_STORAGE_SETUP_MS must be finite and nonnegative."
+                )
+
+    def plan_storage_prefix(
+        self, request: CacheRequestHandle, candidate_tokens: int, overlap_tokens: int
+    ) -> int:
+        """Choose a contiguous L3 span before submitting even the existence query."""
+        queued_read_tokens = 0
+        for info in self.ongoing_prefetch.values():
+            op = info.operation
+            target = (
+                op.stats_requested_tokens
+                if op.host_indices is None
+                else len(op.hash_value) * self.page_size
+            )
+            queued_read_tokens += max(0, target - op.completed_tokens)
+        tokens = choose_storage_prefix(
+            candidate_tokens,
+            self.page_size,
+            self.prefetch_threshold,
+            queued_read_tokens,
+            overlap_tokens,
+            envs.SGLANG_HICACHE_PREFILL_TOKENS_PER_S.get(),
+            envs.SGLANG_HICACHE_STORAGE_TOKENS_PER_S.get(),
+            envs.SGLANG_HICACHE_STORAGE_SETUP_MS.get() / 1000,
+        )
+        available = candidate_tokens // self.page_size * self.page_size
+        outcome = (
+            "skipped" if tokens == 0 else ("full" if tokens == available else "partial")
+        )
+        stats = self._prefetch_outcome_stats
+        stats["admission_" + outcome] += 1
+        stats["admission_candidate_tokens"] += available
+        stats["admission_selected_tokens"] += tokens
+        logger.info(
+            "HiCache L3 admission req=%s action=%s candidate=%d selected=%d "
+            "queued_read_tokens=%d overlap_tokens=%d",
+            request.rid,
+            outcome,
+            available,
+            tokens,
+            queued_read_tokens,
+            overlap_tokens,
+        )
+        return tokens
+
+    def yield_storage_read_to_ready_batch(self, request: CacheRequestHandle) -> bool:
+        """Give a read one already-runnable prefill batch to overlap with."""
+        info = self.ongoing_prefetch.get(request)
+        if info is None or request in self._storage_prefetch_wait:
+            return False
+        op = info.operation
+        if op.is_terminated() or (
+            op.host_indices is not None
+            and op.completed_tokens >= len(op.hash_value) * self.page_size
+        ):
+            return False
+        self._start_storage_prefetch_wait(op)
+        self._prefetch_outcome_stats["admission_yielded_to_batch"] += 1
+        return True
 
     def register_sidecar_pool(
         self, spec: SidecarPoolSpec, entry: Optional[PoolEntry] = None

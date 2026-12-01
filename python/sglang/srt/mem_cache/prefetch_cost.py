@@ -2,7 +2,44 @@
 
 from dataclasses import dataclass
 
-COST_PREFETCH_POLICIES = ("adaptive", "frozen")
+COST_PREFETCH_POLICIES = ("adaptive", "frozen", "admission")
+
+
+def choose_storage_prefix(
+    candidate_tokens: int,
+    page_size: int,
+    threshold: int,
+    queued_read_tokens: int,
+    overlap_tokens: int,
+    prefill_rate: float,
+    storage_rate: float,
+    setup_s: float,
+) -> int:
+    """Maximize predicted saved TTFT over the page-aligned prefix or no read."""
+    pages = candidate_tokens // page_size
+    min_pages = max(1, (threshold + page_size - 1) // page_size)
+    if pages < min_pages:
+        return 0
+    overlap_s = overlap_tokens / prefill_rate
+    start_s = setup_s + queued_read_tokens / storage_rate
+    # Benefit is piecewise linear, changing slope when overlap runs out.
+    # Its optimum is an endpoint or one of the two pages around that point.
+    covered = int(max(0.0, overlap_s - start_s) * storage_rate / page_size)
+    best_tokens, best_gain = 0, 0.0
+    for length in sorted(
+        {
+            min_pages,
+            min(pages, max(min_pages, covered)),
+            min(pages, max(min_pages, covered + 1)),
+            pages,
+        }
+    ):
+        tokens = length * page_size
+        visible_read_s = max(0.0, start_s + tokens / storage_rate - overlap_s)
+        gain = tokens / prefill_rate - visible_read_s
+        if gain > best_gain:
+            best_tokens, best_gain = tokens, gain
+    return best_tokens
 
 
 @dataclass
